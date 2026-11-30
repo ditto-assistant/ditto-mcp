@@ -1,6 +1,12 @@
-# Ditto MCP
+# Ditto MCP (`@heyditto/mcp`)
 
-Local stdio MCP bridge for Ditto Memory.
+Local stdio MCP bridge for [Ditto](https://heyditto.ai) Memory. Handles browser OAuth authorization locally and proxies MCP traffic over stdio to Ditto's hosted Streamable HTTP server at `https://api.heyditto.ai/mcp`.
+
+- **Package**: `@heyditto/mcp` (MIT, Node `22.23.4+`, binary `ditto-mcp`).
+
+## Quick Start
+
+Add to your MCP client config (Claude Desktop, Cursor, etc.):
 
 ```json
 {
@@ -16,27 +22,49 @@ Local stdio MCP bridge for Ditto Memory.
 ## Commands
 
 ```bash
-npx -y @heyditto/mcp login
-npx -y @heyditto/mcp status
-npx -y @heyditto/mcp stdio
-npx -y @heyditto/mcp logout
+npx -y @heyditto/mcp login     # authenticate with Ditto via browser OAuth
+npx -y @heyditto/mcp status    # inspect stored session/config status
+npx -y @heyditto/mcp stdio     # run the stdio MCP bridge (triggers login if needed)
+npx -y @heyditto/mcp logout    # clear local OAuth credentials
 ```
 
-The first `stdio` run also starts login if no valid Ditto OAuth token is
-available. The browser is used only for Ditto authorization; MCP traffic is
-proxied locally over stdio to Ditto's hosted Streamable HTTP MCP server at
-`https://api.heyditto.ai/mcp`.
+## Environment Variables
 
-## Environment
+- `DITTO_API_BASE`: Ditto API base URL (default `https://api.heyditto.ai`).
+- `DITTO_CONFIG_DIR`: directory for local OAuth credentials (default `$XDG_CONFIG_HOME/heyditto/mcp` or `~/.config/heyditto/mcp`).
 
-- `DITTO_API_BASE`: Ditto API base URL. Defaults to `https://api.heyditto.ai`.
-- `DITTO_CONFIG_DIR`: directory for local OAuth credentials. Defaults to
-  `$XDG_CONFIG_HOME/heyditto/mcp` or `~/.config/heyditto/mcp`.
+## MCP Apps Passthrough
 
-## MCP Apps passthrough
+The bridge waits for local host initialization, forwards the host's `io.modelcontextprotocol/ui` extension capability when opening the upstream MCP session, preserves tool/resource/result metadata, and keeps text-only hosts on the standard tool path. The Ditto backend owns all UI resources, tools, authorization, and text fallbacks — the bridge never implements a UI or second tool catalog.
 
-The stdio bridge forwards the connected host's `io.modelcontextprotocol/ui` extension capability when it creates the upstream MCP connection. It waits until the local host has initialized before connecting upstream, preserves tool/resource/result metadata, and leaves text-only hosts on the ordinary tool path. The backend owns UI resources, tools, authorization, and text fallbacks; the bridge does not implement a UI or a second tool catalog.
+## Development
 
-This enables the standard MCP Apps path through stdio when both the backend and host support it. It does not establish rendering support for every Cursor, Claude, ChatGPT, or Codex product, nor publish a plugin or directory listing. Server-side implementation: [backend#3315](https://github.com/ditto-assistant/backend/pull/3315), tracked in [DITTO-423](https://omniaura-team.atlassian.net/browse/DITTO-423) and [DITTO-426](https://omniaura-team.atlassian.net/browse/DITTO-426).
+Requires Node `22.23.4+` (`.nvmrc`). Defined in [package.json](package.json) and [Justfile](Justfile):
 
-Run `npm run check` and `npm test` to verify both MCP hops using the official SDK transports. Tests do not log in to or modify a real Ditto account.
+```bash
+npm ci
+npm run check          # tsc -p tsconfig.json --noEmit (just check)
+npm run build          # compile dist/ (just build)
+npm test               # build + node --test test/*.test.mjs (offline; no real Ditto login)
+just verify            # check + build + npm pack --dry-run
+just local-status      # run against http://localhost:3400 (also local-login, local-stdio)
+```
+
+| Path | Purpose |
+| --- | --- |
+| `src/cli.ts` | CLI commands (`login`, `status`, `stdio`, `logout`, `config`) |
+| `src/stdio.ts` | Stdio ↔ Streamable HTTP MCP proxy and `io.modelcontextprotocol/ui` passthrough |
+| `src/oauth.ts`, `src/browser.ts`, `src/store.ts`, `src/config.ts` | OAuth browser flow, credential store, and config resolution |
+| `test/stdio.test.mjs` | End-to-end two-hop MCP transport tests using official SDK transports |
+| `.github/workflows/ci.yml` | PR check (`npm ci --ignore-scripts`, `npm run check`, `npm test`) |
+| `.github/workflows/publish.yml` | `semantic-release` publish to npm on pushes to `main` |
+
+## Agent Guidance
+
+- **Conventional commits & squash merges**: `publish.yml` runs `semantic-release` on `main` — use conventional PR titles (`feat:`, `fix:`, `docs:`, `chore:`) and never manually bump `package.json` `version` or commit `dist/`.
+- **Thin bridge invariant**: keep tool definitions, authorization, and UI resources in `ditto-assistant/backend`; `ditto-mcp` is strictly an authenticated stdio transport bridge.
+- **Offline tests**: keep `npm test` runnable without network credentials or mutating a real Ditto account.
+
+## License
+
+[MIT](LICENSE)
