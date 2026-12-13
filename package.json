@@ -1,7 +1,7 @@
 {
   "name": "@heyditto/mcp",
   "version": "0.1.0",
-  "description": "Local stdio MCP bridge for Ditto Memory",
+  "description": "HeyDitto (Ditto AI Memory) MCP: local stdio MCP bridge for HeyDitto memory",
   "type": "module",
   "bin": {
     "ditto-mcp": "dist/cli.js"
@@ -26,9 +26,20 @@
     "mcp",
     "model-context-protocol",
     "stdio",
-    "oauth"
+    "oauth",
+    "heyditto",
+    "ditto-ai",
+    "ai-memory",
+    "bittensor",
+    "sn118"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ditto-assistant/ditto-mcp.git"
+  },
+  "homepage": "https://heyditto.ai",
+  "bugs": "https://github.com/ditto-assistant/ditto-mcp/issues",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0"
   },
