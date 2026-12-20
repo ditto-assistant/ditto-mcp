@@ -1,16 +1,36 @@
-# HeyDitto MCP
+# HeyDitto MCP memory server
 
-HeyDitto MCP is from [HeyDitto](https://heyditto.ai), formerly Ditto. [Read the MCP docs](https://heyditto.ai/docs/mcp-server).
+Keep a project decision available when you switch from Claude Code to Cursor. Both clients can connect to the same [HeyDitto memory](https://heyditto.ai/product/memory) over Streamable HTTP. This repository contains the local bridge for clients that need stdio.
 
-This local stdio bridge for HeyDitto memory handles browser OAuth authorization locally and proxies MCP traffic over stdio to HeyDitto's hosted Streamable HTTP server at `https://api.heyditto.ai/mcp`.
+## Connect Claude Code
 
-- **Package**: `@heyditto/mcp` (MIT, Node `22.23.4+`, binary `ditto-mcp`).
+Run this in your project, then open Claude Code and use `/mcp` to sign in.
 
-## Quick Start
+```sh
+claude mcp add --transport http heyditto https://api.heyditto.ai/mcp
+```
+
+## Connect Cursor
+
+[Add HeyDitto to Cursor](https://cursor.com/install-mcp?name=heyditto&config=eyJ1cmwiOiJodHRwczovL2FwaS5oZXlkaXR0by5haS9tY3AifQ%3D%3D). Review the server URL, confirm the installation and sign in with the same account.
+
+For manual setup, add `"heyditto": { "url": "https://api.heyditto.ai/mcp" }` inside `mcpServers` in `~/.cursor/mcp.json`. Choose one setup method per client.
+
+## Test recall across tools
+
+1. In Claude Code, ask “Save this to HeyDitto memory. Project Juniper uses UTC for invoice dates because customers work across time zones.” Confirm the save succeeded.
+2. Start a fresh chat in Cursor. Ask “Search HeyDitto memory for Project Juniper. Which time zone should invoice tests use, and why?”
+3. Check that the result includes UTC and the reason. If it comes up empty, check the signed-in account and tool permissions in both clients.
+
+Connecting a client does not automatically save every conversation. See the [MCP setup guide](https://heyditto.ai/docs/mcp-server) for other clients and sign-in help.
+
+## Local stdio bridge
+
+Use `@heyditto/mcp` when a client requires a local process. The bridge handles browser OAuth locally and forwards requests to the hosted server. It requires Node.js in a [supported version range](./package.json).
 
 Install locally with `npm i @heyditto/mcp`.
 
-Add to your MCP client config (Claude Desktop, Cursor, etc.):
+Add this entry to your client configuration.
 
 ```json
 {
