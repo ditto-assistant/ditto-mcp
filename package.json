@@ -41,7 +41,7 @@
   "homepage": "https://heyditto.ai",
   "bugs": "https://github.com/ditto-assistant/ditto-mcp/issues",
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.29.0"
+    "@modelcontextprotocol/sdk": "^1.32.0"
   },
   "devDependencies": {
     "@semantic-release/commit-analyzer": "^13.0.1",
