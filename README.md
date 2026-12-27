@@ -81,13 +81,21 @@ just local-status      # run against http://localhost:3400 (also local-login, lo
 | `src/oauth.ts`, `src/browser.ts`, `src/store.ts`, `src/config.ts` | OAuth browser flow, credential store, and config resolution |
 | `test/stdio.test.mjs` | End-to-end two-hop MCP transport tests using official SDK transports |
 | `.github/workflows/ci.yml` | PR check (`npm ci --ignore-scripts`, `npm run check`, `npm test`) |
-| `.github/workflows/publish.yml` | `semantic-release` publish to npm on pushes to `main` |
+| `.github/workflows/publish.yml` | Versions with `semantic-release`, then stages the package on npm for 2FA approval |
 
 ## Agent Guidance
 
 - **Conventional commits & squash merges**: `publish.yml` runs `semantic-release` on `main` — use conventional PR titles (`feat:`, `fix:`, `docs:`, `chore:`) and never manually bump `package.json` `version` or commit `dist/`.
 - **Thin bridge invariant**: keep tool definitions, authorization, and UI resources in `ditto-assistant/backend`; `ditto-mcp` is strictly an authenticated stdio transport bridge.
 - **Offline tests**: keep `npm test` runnable without network credentials or mutating a real HeyDitto account.
+
+## Releases
+
+Merging a releasable commit to `main` runs `.github/workflows/publish.yml` in two jobs. `version` runs semantic-release, tags the version, creates the GitHub release and packs the tarball. It has no npm access. `stage` can reach npm through OIDC, but only downloads that tarball and runs `npm stage publish`. It never installs dependencies or runs package scripts.
+
+A staged version is not public. A maintainer approves it with 2FA on the package page on npmjs.com, or with `npm stage list` and `npm stage approve <stage-id>`. Compare the SHA-512 in the run summary with `npm stage download <stage-id>` first. The tag and GitHub release exist before approval.
+
+If `stage` fails, fix the cause and re-run only that job. Do not publish by hand or add an npm token. If you reject a version, land another `fix:` commit to release the next one.
 
 ## License
 
