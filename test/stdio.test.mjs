@@ -10,7 +10,8 @@ import {
   ListToolsRequestSchema,
   ReadResourceRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import { appCapabilities, createStdioBridge } from "../dist/stdio.js";
+import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { appCapabilities, createAuthorizedFetch, createStdioBridge } from "../dist/stdio.js";
 
 const extension = "io.modelcontextprotocol/ui";
 const mime = "text/html;profile=mcp-app";
@@ -121,4 +122,204 @@ test("capability filtering copies UI settings without claiming unimplemented pro
   assert.equal(forwarded.extensions["other-extension"], undefined);
   assert.equal(forwarded.elicitation, undefined);
   assert.equal(forwarded.tasks, undefined);
+});
+
+test("authorized fetch resolves a fresh token per request and retries once on 401", async () => {
+  const tokens = ["token-1", "token-2", "token-3"];
+  const resolveCalls = [];
+  const resolveToken = async (opts) => {
+    resolveCalls.push(opts);
+    return tokens.shift();
+  };
+  const seenAuth = [];
+  let attempt = 0;
+  const authedFetch = createAuthorizedFetch(resolveToken, async (_url, init) => {
+    attempt++;
+    seenAuth.push(new Headers(init?.headers).get("authorization"));
+    if (attempt === 2) {
+      return new Response("unauthorized", { status: 401 });
+    }
+    return new Response("ok", { status: 200 });
+  });
+
+  const first = await authedFetch("https://api.heyditto.ai/mcp", { method: "POST" });
+  assert.equal(first.status, 200);
+  const second = await authedFetch("https://api.heyditto.ai/mcp", { method: "POST" });
+  assert.equal(second.status, 200);
+
+  assert.deepEqual(seenAuth, ["Bearer token-1", "Bearer token-2", "Bearer token-3"]);
+  assert.deepEqual(resolveCalls, [
+    { interactive: true },
+    { interactive: true },
+    { interactive: true, forceRefresh: true, rejectedToken: "token-2" },
+  ]);
+});
+
+test("authorized fetch does not retry infinitely when the refreshed token also receives 401", async () => {
+  let tokenNum = 0;
+  let fetchCalls = 0;
+  const authedFetch = createAuthorizedFetch(
+    async () => `token-${++tokenNum}`,
+    async () => {
+      fetchCalls++;
+      return new Response("unauthorized", { status: 401 });
+    },
+  );
+
+  const response = await authedFetch("https://api.heyditto.ai/mcp", { method: "POST" });
+  assert.equal(response.status, 401);
+  assert.equal(fetchCalls, 2);
+});
+
+test("authorized fetch rejects already-aborted requests before resolving a token", async () => {
+  let tokenCalls = 0;
+  let fetchCalls = 0;
+  const authedFetch = createAuthorizedFetch(
+    async () => {
+      tokenCalls++;
+      return "token-1";
+    },
+    async () => {
+      fetchCalls++;
+      return new Response("ok", { status: 200 });
+    },
+  );
+  const controller = new AbortController();
+  controller.abort();
+
+  await assert.rejects(
+    authedFetch("https://api.heyditto.ai/mcp", { method: "POST", signal: controller.signal }),
+    (err) => err?.name === "AbortError",
+  );
+  assert.equal(tokenCalls, 0);
+  assert.equal(fetchCalls, 0);
+});
+
+test("authorized fetch throws AbortError when aborted while baseFetch resolves a 401", async () => {
+  const controller = new AbortController();
+  let tokenCalls = 0;
+  const authedFetch = createAuthorizedFetch(
+    async () => {
+      tokenCalls++;
+      return "token-1";
+    },
+    async () => {
+      controller.abort();
+      return new Response("unauthorized", { status: 401 });
+    },
+  );
+
+  await assert.rejects(
+    authedFetch("https://api.heyditto.ai/mcp", { method: "POST", signal: controller.signal }),
+    (err) => err?.name === "AbortError",
+  );
+  assert.equal(tokenCalls, 1);
+});
+
+test("retiring a failed upstream client waits for sibling in-flight requests before closing", async (t) => {
+  const upstream = new Server({ name: "test-backend", version: "1" }, { capabilities: { tools: {}, resources: {} } });
+  upstream.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [tool] }));
+  let releaseSibling;
+  const siblingReady = new Promise((resolve) => {
+    releaseSibling = resolve;
+  });
+  let connections = 0;
+  let firstClosed = false;
+  const remotes = [];
+
+  const bridge = createStdioBridge(async (capabilities) => {
+    connections++;
+    const remote = new Client({ name: "test-bridge", version: "1" }, { capabilities });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await upstream.connect(serverTransport);
+    await remote.connect(clientTransport);
+    const origClose = remote.close.bind(remote);
+    if (connections === 1) {
+      remote.close = async () => {
+        firstClosed = true;
+        return origClose();
+      };
+      const origListTools = remote.listTools.bind(remote);
+      remote.listTools = async (params) => {
+        if (params?.cursor === "fail-401") {
+          throw new StreamableHTTPError(401, "Unauthorized");
+        }
+        await siblingReady;
+        return origListTools(params);
+      };
+    }
+    remotes.push(remote);
+    return remote;
+  });
+
+  const host = new Client({ name: "generic-host", version: "1" }, { capabilities: {} });
+  const [hostTransport, bridgeTransport] = InMemoryTransport.createLinkedPair();
+  await bridge.connect(bridgeTransport);
+  await host.connect(hostTransport);
+  t.after(async () => {
+    await host.close();
+    await bridge.close();
+    for (const r of remotes) await r.close().catch(() => {});
+    await upstream.close();
+  });
+
+  const siblingCall = host.listTools({ cursor: "slow-sibling" });
+  await assert.rejects(host.listTools({ cursor: "fail-401" }), /Unauthorized/);
+  assert.equal(firstClosed, false, "retired client must stay open while sibling request is in flight");
+
+  releaseSibling();
+  const siblingResult = await siblingCall;
+  assert.equal(siblingResult.tools.length, 1);
+  assert.equal(firstClosed, true, "retired client should close once sibling request completes");
+
+  await host.listTools();
+  assert.equal(connections, 2);
+});
+
+test("bridge resets upstream client after mid-session 401 or transport close", async (t) => {
+  const upstream = new Server({ name: "test-backend", version: "1" }, { capabilities: { tools: {}, resources: {} } });
+  upstream.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [tool] }));
+  let connections = 0;
+  let failNextWith401 = false;
+  let activeRemote;
+  const bridge = createStdioBridge(async (capabilities) => {
+    connections++;
+    const remote = new Client({ name: "test-bridge", version: "1" }, { capabilities });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await upstream.connect(serverTransport);
+    await remote.connect(clientTransport);
+    const origListTools = remote.listTools.bind(remote);
+    remote.listTools = async (params) => {
+      if (failNextWith401) {
+        failNextWith401 = false;
+        throw new StreamableHTTPError(401, "Unauthorized");
+      }
+      return origListTools(params);
+    };
+    activeRemote = remote;
+    return remote;
+  });
+
+  const host = new Client({ name: "generic-host", version: "1" }, { capabilities: {} });
+  const [hostTransport, bridgeTransport] = InMemoryTransport.createLinkedPair();
+  await bridge.connect(bridgeTransport);
+  await host.connect(hostTransport);
+  t.after(async () => {
+    await host.close();
+    await bridge.close();
+    await activeRemote?.close();
+    await upstream.close();
+  });
+
+  await host.listTools();
+  assert.equal(connections, 1);
+
+  failNextWith401 = true;
+  await assert.rejects(host.listTools(), /Unauthorized/);
+  await host.listTools();
+  assert.equal(connections, 2);
+
+  await activeRemote.close();
+  await host.listTools();
+  assert.equal(connections, 3);
 });
