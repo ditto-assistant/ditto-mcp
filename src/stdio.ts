@@ -41,7 +41,11 @@ export function createAuthorizedFetch(
     const headers = new Headers(init?.headers);
     headers.set("Authorization", `Bearer ${token}`);
     const response = await baseFetch(url, { ...init, headers });
-    if (response.status !== 401 || init?.signal?.aborted) {
+    if (init?.signal?.aborted) {
+      await response.body?.cancel().catch(() => {});
+      throw init.signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+    }
+    if (response.status !== 401) {
       return response;
     }
 

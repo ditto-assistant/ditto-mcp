@@ -212,3 +212,135 @@ test("login completes end-to-end when callback arrives before deadline", async (
   const stored = await readAuth();
   assert.equal(stored.accessToken, "login-access-token");
 });
+
+test("refresh single-flight keys by credential snapshot and does not overwrite newer auth", async (t) => {
+  let releaseOldRefresh;
+  const oldRefreshGate = new Promise((resolve) => {
+    releaseOldRefresh = resolve;
+  });
+  const apiBase = await startOAuthServer(t, async (req, res) => {
+    if (req.url === "/token" && req.method === "POST") {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const params = new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
+      const rt = params.get("refresh_token");
+      if (rt === "old-refresh") {
+        await oldRefreshGate;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            access_token: "stale-refreshed-token",
+            token_type: "Bearer",
+            expires_in: 3600,
+            refresh_token: "stale-rotated-refresh",
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          access_token: "new-refreshed-token",
+          token_type: "Bearer",
+          expires_in: 3600,
+          refresh_token: "new-rotated-refresh",
+        }),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await withTempEnv(t, apiBase);
+
+  await writeAuth({
+    clientId: "client-old",
+    redirectUri: "http://127.0.0.1:12345/callback",
+    accessToken: "old-expired",
+    refreshToken: "old-refresh",
+    expiresAt: Date.now() - 10_000,
+  });
+
+  const oldFlight = getAccessToken({ interactive: false });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  await writeAuth({
+    clientId: "client-new",
+    redirectUri: "http://127.0.0.1:12345/callback",
+    accessToken: "new-initial",
+    refreshToken: "new-refresh",
+    expiresAt: Date.now() + 3_600_000,
+  });
+
+  const newToken = await getAccessToken({ interactive: false, forceRefresh: true });
+  assert.equal(newToken, "new-refreshed-token");
+
+  releaseOldRefresh();
+  await oldFlight;
+
+  const stored = await readAuth();
+  assert.equal(stored.clientId, "client-new");
+  assert.equal(stored.accessToken, "new-refreshed-token");
+  assert.equal(stored.refreshToken, "new-rotated-refresh");
+});
+
+test("getAccessToken does not return an access token the caller marked as rejected", async (t) => {
+  const apiBase = await startOAuthServer(t, (_req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        access_token: "same-rejected-token",
+        token_type: "Bearer",
+        expires_in: 3600,
+        refresh_token: "rt-1",
+      }),
+    );
+  });
+  await withTempEnv(t, apiBase);
+
+  await writeAuth({
+    clientId: "client-1",
+    redirectUri: "http://127.0.0.1:12345/callback",
+    accessToken: "same-rejected-token",
+    refreshToken: "rt-1",
+    expiresAt: Date.now() + 3_600_000,
+  });
+
+  await assert.rejects(
+    getAccessToken({
+      interactive: false,
+      forceRefresh: true,
+      rejectedToken: "same-rejected-token",
+    }),
+    /not logged in/i,
+  );
+});
+
+test("refreshToken persists rotated refresh_token before rejecting unsupported token_type", async (t) => {
+  const apiBase = await startOAuthServer(t, (_req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        access_token: "opaque-token",
+        token_type: "DPoP",
+        expires_in: 3600,
+        refresh_token: "rotated-refresh-token",
+      }),
+    );
+  });
+  await withTempEnv(t, apiBase);
+
+  const auth = {
+    clientId: "client-1",
+    redirectUri: "http://127.0.0.1:12345/callback",
+    accessToken: "expired-token",
+    refreshToken: "old-refresh-token",
+    expiresAt: Date.now() - 10_000,
+  };
+  await writeAuth(auth);
+
+  await assert.rejects(refreshToken(auth), /Unsupported Ditto token type: DPoP/);
+
+  const stored = await readAuth();
+  assert.equal(stored.refreshToken, "rotated-refresh-token");
+});

@@ -270,11 +270,16 @@ async function exchangeCode(input: {
   return (await response.json()) as TokenResponse;
 }
 
+function authSnapshotKey(auth: StoredAuth): string {
+  return JSON.stringify([auth.clientId, auth.refreshToken ?? "", auth.accessToken]);
+}
+
 export async function refreshToken(auth: StoredAuth): Promise<StoredAuth | null> {
   if (!auth.refreshToken) {
     return null;
   }
 
+  const snapshotKey = authSnapshotKey(auth);
   const body = new URLSearchParams({
     grant_type: "refresh_token",
     refresh_token: auth.refreshToken,
@@ -295,12 +300,26 @@ export async function refreshToken(auth: StoredAuth): Promise<StoredAuth | null>
   }
 
   const token = (await response.json()) as TokenResponse;
-  if (token.token_type?.toLowerCase() !== "bearer") {
-    throw new Error(`Unsupported Ditto token type: ${token.token_type}`);
-  }
-  if (!token.access_token || !Number.isFinite(token.expires_in) || token.expires_in <= 0) {
+  const current = await readAuth();
+  const stillCurrent = !current || authSnapshotKey(current) === snapshotKey;
+
+  const unsupportedTokenType = token.token_type?.toLowerCase() !== "bearer";
+  const invalidPayload =
+    !token.access_token || !Number.isFinite(token.expires_in) || token.expires_in <= 0;
+  if (unsupportedTokenType || invalidPayload) {
+    if (stillCurrent && token.refresh_token && token.refresh_token !== auth.refreshToken) {
+      await writeAuth({ ...auth, refreshToken: token.refresh_token });
+    }
+    if (unsupportedTokenType) {
+      throw new Error(`Unsupported Ditto token type: ${token.token_type}`);
+    }
     throw new Error("Ditto OAuth token refresh returned an invalid token payload");
   }
+
+  if (!stillCurrent && current) {
+    return current;
+  }
+
   const next: StoredAuth = {
     ...auth,
     accessToken: token.access_token,
@@ -367,25 +386,37 @@ export async function login(options?: LoginOptions): Promise<StoredAuth> {
   return auth;
 }
 
-let inFlightRefresh: Promise<StoredAuth | null> | undefined;
-let inFlightLogin: Promise<StoredAuth> | undefined;
+const inFlightRefresh = new Map<string, Promise<StoredAuth | null>>();
+const inFlightLogin = new Map<number, Promise<StoredAuth>>();
 
 function refreshSingleFlight(auth: StoredAuth): Promise<StoredAuth | null> {
-  if (!inFlightRefresh) {
-    inFlightRefresh = refreshToken(auth).finally(() => {
-      inFlightRefresh = undefined;
-    });
+  const key = authSnapshotKey(auth);
+  const existing = inFlightRefresh.get(key);
+  if (existing) {
+    return existing;
   }
-  return inFlightRefresh;
+  const flight = refreshToken(auth).finally(() => {
+    if (inFlightRefresh.get(key) === flight) {
+      inFlightRefresh.delete(key);
+    }
+  });
+  inFlightRefresh.set(key, flight);
+  return flight;
 }
 
 function loginSingleFlight(options?: LoginOptions): Promise<StoredAuth> {
-  if (!inFlightLogin) {
-    inFlightLogin = login(options).finally(() => {
-      inFlightLogin = undefined;
-    });
+  const timeoutMs = options?.timeoutMs ?? defaultLoginTimeoutMs;
+  const existing = inFlightLogin.get(timeoutMs);
+  if (existing) {
+    return existing;
   }
-  return inFlightLogin;
+  const flight = login({ ...options, timeoutMs }).finally(() => {
+    if (inFlightLogin.get(timeoutMs) === flight) {
+      inFlightLogin.delete(timeoutMs);
+    }
+  });
+  inFlightLogin.set(timeoutMs, flight);
+  return flight;
 }
 
 export async function getAccessToken(options: GetAccessTokenOptions): Promise<string> {
@@ -400,7 +431,7 @@ export async function getAccessToken(options: GetAccessTokenOptions): Promise<st
   if (existing) {
     try {
       const refreshed = await refreshSingleFlight(existing);
-      if (refreshed) {
+      if (refreshed && refreshed.accessToken !== options.rejectedToken) {
         return refreshed.accessToken;
       }
     } catch (error) {

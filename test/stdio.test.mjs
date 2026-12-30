@@ -195,6 +195,27 @@ test("authorized fetch rejects already-aborted requests before resolving a token
   assert.equal(fetchCalls, 0);
 });
 
+test("authorized fetch throws AbortError when aborted while baseFetch resolves a 401", async () => {
+  const controller = new AbortController();
+  let tokenCalls = 0;
+  const authedFetch = createAuthorizedFetch(
+    async () => {
+      tokenCalls++;
+      return "token-1";
+    },
+    async () => {
+      controller.abort();
+      return new Response("unauthorized", { status: 401 });
+    },
+  );
+
+  await assert.rejects(
+    authedFetch("https://api.heyditto.ai/mcp", { method: "POST", signal: controller.signal }),
+    (err) => err?.name === "AbortError",
+  );
+  assert.equal(tokenCalls, 1);
+});
+
 test("retiring a failed upstream client waits for sibling in-flight requests before closing", async (t) => {
   const upstream = new Server({ name: "test-backend", version: "1" }, { capabilities: { tools: {}, resources: {} } });
   upstream.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [tool] }));
