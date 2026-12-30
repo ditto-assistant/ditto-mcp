@@ -7,6 +7,36 @@ import { openBrowser } from "./browser.js";
 import { readAuth, writeAuth, type StoredAuth } from "./store.js";
 
 const authSkewMs = 60_000;
+export const defaultLoginTimeoutMs = 5 * 60_000;
+
+export interface LoginOptions {
+  timeoutMs?: number;
+  openBrowser?: (url: string) => Promise<void>;
+}
+
+export interface GetAccessTokenOptions {
+  interactive: boolean;
+  forceRefresh?: boolean;
+  rejectedToken?: string;
+  loginTimeoutMs?: number;
+}
+
+export class OAuthRefreshError extends Error {
+  readonly status: number;
+  readonly detail: string;
+
+  constructor(status: number, detail = "") {
+    const trimmed = detail.trim().slice(0, 200);
+    super(
+      trimmed
+        ? `Ditto OAuth token refresh failed (${status}): ${trimmed}`
+        : `Ditto OAuth token refresh failed (${status})`,
+    );
+    this.name = "OAuthRefreshError";
+    this.status = status;
+    this.detail = trimmed;
+  }
+}
 
 interface RegisterResponse {
   client_id: string;
@@ -33,20 +63,56 @@ function callbackPage(title: string, detail: string): string {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${title}</title><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;background:#f7f7f8;color:#111}.card{background:#fff;border:1px solid #ddd;border-radius:10px;padding:24px;max-width:360px;text-align:center}h1{font-size:18px;margin:0 0 8px}p{font-size:14px;color:#555;margin:0;line-height:1.4}</style></head><body><main class="card"><h1>${title}</h1><p>${detail}</p></main></body></html>`;
 }
 
-async function startLoopback(state: string): Promise<{
+async function startLoopback(
+  state: string,
+  timeoutMs: number,
+): Promise<{
   redirectUri: string;
   waitForCode: Promise<string>;
+  close: () => void;
 }> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new Error(`Invalid OAuth login timeout: ${timeoutMs}`);
+  }
+
   const sockets = new Set<Socket>();
   let resolveCode!: (code: string) => void;
   let rejectCode!: (error: unknown) => void;
+  let settled = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let closeTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const clearDeadline = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+  };
+
   const waitForCode = new Promise<string>((resolve, reject) => {
-    resolveCode = resolve;
-    rejectCode = reject;
+    resolveCode = (code: string) => {
+      if (settled) return;
+      settled = true;
+      clearDeadline();
+      resolve(code);
+    };
+    rejectCode = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearDeadline();
+      reject(error);
+    };
   });
+  // Prevent unhandled rejections if login fails before waitForCode is awaited.
+  waitForCode.catch(() => {});
 
   let closed = false;
   const closeServer = () => {
+    clearDeadline();
+    if (closeTimer) {
+      clearTimeout(closeTimer);
+      closeTimer = undefined;
+    }
     if (closed) {
       return;
     }
@@ -56,6 +122,14 @@ async function startLoopback(state: string): Promise<{
     for (const socket of sockets) {
       socket.destroy();
     }
+  };
+
+  const scheduleClose = () => {
+    if (closeTimer || closed) {
+      return;
+    }
+    closeTimer = setTimeout(closeServer, 25);
+    closeTimer.unref?.();
   };
 
   const server = http.createServer((req, res) => {
@@ -81,9 +155,10 @@ async function startLoopback(state: string): Promise<{
         "Content-Type": "text/html",
         Connection: "close",
       });
-      res.end(callbackPage("Ditto authorization failed", error));
-      rejectCode(new Error(error));
-      setTimeout(closeServer, 25);
+      res.end(callbackPage("Ditto authorization failed", error), () => {
+        rejectCode(new Error(error));
+        scheduleClose();
+      });
       return;
     }
 
@@ -92,9 +167,10 @@ async function startLoopback(state: string): Promise<{
         "Content-Type": "text/html",
         Connection: "close",
       });
-      res.end(callbackPage("Ditto authorization failed", "Invalid callback state."));
-      rejectCode(new Error("OAuth callback state mismatch"));
-      setTimeout(closeServer, 25);
+      res.end(callbackPage("Ditto authorization failed", "Invalid callback state."), () => {
+        rejectCode(new Error("OAuth callback state mismatch"));
+        scheduleClose();
+      });
       return;
     }
 
@@ -102,9 +178,13 @@ async function startLoopback(state: string): Promise<{
       "Content-Type": "text/html",
       Connection: "close",
     });
-    res.end(callbackPage("Ditto connected", "You can close this tab and return to your editor."));
-    resolveCode(code);
-    setTimeout(closeServer, 25);
+    res.end(
+      callbackPage("Ditto connected", "You can close this tab and return to your editor."),
+      () => {
+        resolveCode(code);
+        scheduleClose();
+      },
+    );
   });
   server.on("connection", (socket) => {
     sockets.add(socket);
@@ -125,9 +205,20 @@ async function startLoopback(state: string): Promise<{
     throw new Error("Loopback server address was unavailable");
   }
 
+  timer = setTimeout(() => {
+    timer = undefined;
+    closeServer();
+    rejectCode(
+      new Error(
+        `Ditto OAuth login timed out after ${Math.ceil(timeoutMs / 1000)}s waiting for browser callback.`,
+      ),
+    );
+  }, timeoutMs);
+
   return {
     redirectUri: `http://127.0.0.1:${address.port}/callback`,
     waitForCode,
+    close: closeServer,
   };
 }
 
@@ -177,7 +268,7 @@ async function exchangeCode(input: {
   return (await response.json()) as TokenResponse;
 }
 
-async function refreshToken(auth: StoredAuth): Promise<StoredAuth | null> {
+export async function refreshToken(auth: StoredAuth): Promise<StoredAuth | null> {
   if (!auth.refreshToken) {
     return null;
   }
@@ -197,10 +288,17 @@ async function refreshToken(auth: StoredAuth): Promise<StoredAuth | null> {
     body,
   });
   if (!response.ok) {
-    return null;
+    const detail = await response.text().catch(() => "");
+    throw new OAuthRefreshError(response.status, detail);
   }
 
   const token = (await response.json()) as TokenResponse;
+  if (token.token_type?.toLowerCase() !== "bearer") {
+    throw new Error(`Unsupported Ditto token type: ${token.token_type}`);
+  }
+  if (!token.access_token || !Number.isFinite(token.expires_in) || token.expires_in <= 0) {
+    throw new Error("Ditto OAuth token refresh returned an invalid token payload");
+  }
   const next: StoredAuth = {
     ...auth,
     accessToken: token.access_token,
@@ -212,25 +310,36 @@ async function refreshToken(auth: StoredAuth): Promise<StoredAuth | null> {
   return next;
 }
 
-export async function login(): Promise<StoredAuth> {
+export async function login(options?: LoginOptions): Promise<StoredAuth> {
+  const timeoutMs = options?.timeoutMs ?? defaultLoginTimeoutMs;
+  const open = options?.openBrowser ?? openBrowser;
   const state = randomBase64Url(16);
   const codeVerifier = randomBase64Url(48);
   const codeChallenge = pkceChallenge(codeVerifier);
-  const loopback = await startLoopback(state);
-  const client = await registerClient(loopback.redirectUri);
+  const loopback = await startLoopback(state, timeoutMs);
 
-  const authorize = new URL(`${apiBaseURL()}/authorize`);
-  authorize.searchParams.set("response_type", "code");
-  authorize.searchParams.set("client_id", client.client_id);
-  authorize.searchParams.set("redirect_uri", loopback.redirectUri);
-  authorize.searchParams.set("scope", "mcp:read mcp:write offline_access");
-  authorize.searchParams.set("state", state);
-  authorize.searchParams.set("code_challenge", codeChallenge);
-  authorize.searchParams.set("code_challenge_method", "S256");
+  let client: RegisterResponse;
+  let code: string;
+  try {
+    client = await registerClient(loopback.redirectUri);
 
-  process.stderr.write(`Opening Ditto authorization in your browser for ${packageName}.\n`);
-  await openBrowser(authorize.toString());
-  const code = await loopback.waitForCode;
+    const authorize = new URL(`${apiBaseURL()}/authorize`);
+    authorize.searchParams.set("response_type", "code");
+    authorize.searchParams.set("client_id", client.client_id);
+    authorize.searchParams.set("redirect_uri", loopback.redirectUri);
+    authorize.searchParams.set("scope", "mcp:read mcp:write offline_access");
+    authorize.searchParams.set("state", state);
+    authorize.searchParams.set("code_challenge", codeChallenge);
+    authorize.searchParams.set("code_challenge_method", "S256");
+
+    process.stderr.write(`Opening Ditto authorization in your browser for ${packageName}.\n`);
+    await open(authorize.toString());
+    code = await loopback.waitForCode;
+  } catch (error) {
+    loopback.close();
+    throw error;
+  }
+
   const token = await exchangeCode({
     code,
     codeVerifier,
@@ -239,7 +348,7 @@ export async function login(): Promise<StoredAuth> {
     redirectUri: loopback.redirectUri,
   });
 
-  if (token.token_type.toLowerCase() !== "bearer") {
+  if (token.token_type?.toLowerCase() !== "bearer") {
     throw new Error(`Unsupported Ditto token type: ${token.token_type}`);
   }
 
@@ -256,16 +365,51 @@ export async function login(): Promise<StoredAuth> {
   return auth;
 }
 
-export async function getAccessToken(options: { interactive: boolean }): Promise<string> {
+let inFlightRefresh: Promise<StoredAuth | null> | undefined;
+let inFlightLogin: Promise<StoredAuth> | undefined;
+
+function refreshSingleFlight(auth: StoredAuth): Promise<StoredAuth | null> {
+  if (!inFlightRefresh) {
+    inFlightRefresh = refreshToken(auth).finally(() => {
+      inFlightRefresh = undefined;
+    });
+  }
+  return inFlightRefresh;
+}
+
+function loginSingleFlight(options?: LoginOptions): Promise<StoredAuth> {
+  if (!inFlightLogin) {
+    inFlightLogin = login(options).finally(() => {
+      inFlightLogin = undefined;
+    });
+  }
+  return inFlightLogin;
+}
+
+export async function getAccessToken(options: GetAccessTokenOptions): Promise<string> {
   const existing = await readAuth();
-  if (existing && existing.expiresAt > Date.now() + authSkewMs) {
+  const rejected = Boolean(options.rejectedToken && existing?.accessToken === options.rejectedToken);
+  const stillValid = Boolean(existing && existing.expiresAt > Date.now() + authSkewMs);
+
+  if (existing && stillValid && (!options.forceRefresh || (options.rejectedToken && !rejected))) {
     return existing.accessToken;
   }
 
   if (existing) {
-    const refreshed = await refreshToken(existing);
-    if (refreshed) {
-      return refreshed.accessToken;
+    try {
+      const refreshed = await refreshSingleFlight(existing);
+      if (refreshed) {
+        return refreshed.accessToken;
+      }
+    } catch (error) {
+      if (error instanceof OAuthRefreshError && (error.status === 400 || error.status === 401)) {
+        if (!options.interactive) {
+          throw error;
+        }
+        process.stderr.write(`${error.message}; starting browser login.\n`);
+      } else {
+        throw error;
+      }
     }
   }
 
@@ -273,7 +417,9 @@ export async function getAccessToken(options: { interactive: boolean }): Promise
     throw new Error("Ditto is not logged in. Run `npx -y @heyditto/mcp login`.");
   }
 
-  const next = await login();
+  const next = await loginSingleFlight(
+    options.loginTimeoutMs !== undefined ? { timeoutMs: options.loginTimeoutMs } : undefined,
+  );
   return next.accessToken;
 }
 
