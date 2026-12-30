@@ -10,7 +10,7 @@ import {
   login,
   refreshToken,
 } from "../dist/oauth.js";
-import { readAuth, writeAuth } from "../dist/store.js";
+import { clearAuth, readAuth, writeAuth } from "../dist/store.js";
 
 async function startOAuthServer(t, handler) {
   const server = http.createServer(handler);
@@ -343,4 +343,41 @@ test("refreshToken persists rotated refresh_token before rejecting unsupported t
 
   const stored = await readAuth();
   assert.equal(stored.refreshToken, "rotated-refresh-token");
+});
+
+test("refreshToken does not restore credentials cleared by logout while in flight", async (t) => {
+  let releaseRefresh;
+  const gate = new Promise((resolve) => {
+    releaseRefresh = resolve;
+  });
+  const apiBase = await startOAuthServer(t, async (_req, res) => {
+    await gate;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        access_token: "resurrected-token",
+        token_type: "Bearer",
+        expires_in: 3600,
+        refresh_token: "resurrected-refresh",
+      }),
+    );
+  });
+  await withTempEnv(t, apiBase);
+
+  const auth = {
+    clientId: "client-1",
+    redirectUri: "http://127.0.0.1:12345/callback",
+    accessToken: "expired-token",
+    refreshToken: "old-refresh-token",
+    expiresAt: Date.now() - 10_000,
+  };
+  await writeAuth(auth);
+
+  const pending = refreshToken(auth);
+  await clearAuth();
+  releaseRefresh();
+
+  const result = await pending;
+  assert.equal(result, null);
+  assert.equal(await readAuth(), null);
 });

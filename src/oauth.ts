@@ -301,7 +301,10 @@ export async function refreshToken(auth: StoredAuth): Promise<StoredAuth | null>
 
   const token = (await response.json()) as TokenResponse;
   const current = await readAuth();
-  const stillCurrent = !current || authSnapshotKey(current) === snapshotKey;
+  if (!current) {
+    return null;
+  }
+  const stillCurrent = authSnapshotKey(current) === snapshotKey;
 
   const unsupportedTokenType = token.token_type?.toLowerCase() !== "bearer";
   const invalidPayload =
@@ -316,7 +319,7 @@ export async function refreshToken(auth: StoredAuth): Promise<StoredAuth | null>
     throw new Error("Ditto OAuth token refresh returned an invalid token payload");
   }
 
-  if (!stillCurrent && current) {
+  if (!stillCurrent) {
     return current;
   }
 
