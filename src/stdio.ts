@@ -31,7 +31,13 @@ export function createAuthorizedFetch(
   baseFetch: FetchLike = fetch,
 ): FetchLike {
   return async (url, init) => {
+    if (init?.signal?.aborted) {
+      throw init.signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+    }
     const token = await resolveToken({ interactive: true });
+    if (init?.signal?.aborted) {
+      throw init.signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+    }
     const headers = new Headers(init?.headers);
     headers.set("Authorization", `Bearer ${token}`);
     const response = await baseFetch(url, { ...init, headers });
@@ -45,6 +51,9 @@ export function createAuthorizedFetch(
       forceRefresh: true,
       rejectedToken: token,
     });
+    if (init?.signal?.aborted) {
+      throw init.signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+    }
     const retryHeaders = new Headers(init?.headers);
     retryHeaders.set("Authorization", `Bearer ${refreshedToken}`);
     return baseFetch(url, { ...init, headers: retryHeaders });
@@ -89,56 +98,111 @@ export function createStdioBridge(connect = connectRemote): Server {
   // The local initialize must finish before creating the upstream client:
   // otherwise the backend never learns that the real host supports MCP Apps.
   // Concurrent initial requests share a connection; a failed login/connect or
-  // mid-session auth/session failure resets the upstream client so later
-  // requests can recover rather than poisoning the bridge permanently.
-  let remote: Promise<Client> | undefined;
+  // mid-session auth/session failure retires the upstream client so later
+  // requests reconnect without interrupting sibling in-flight calls.
+  interface ManagedRemote {
+    pending: Promise<Client>;
+    inFlight: number;
+    retired: boolean;
+    closed: boolean;
+  }
+
+  let remote: ManagedRemote | undefined;
+  const retiredRemotes = new Set<ManagedRemote>();
   let closed = false;
-  const resetRemote = (target: Promise<Client>) => {
-    if (remote !== target) return;
-    remote = undefined;
-    void target.then((client) => client.close()).catch(() => {});
+
+  const closeManaged = (entry: ManagedRemote) => {
+    if (entry.closed) return;
+    entry.closed = true;
+    retiredRemotes.delete(entry);
+    void entry.pending.then((client) => client.close()).catch(() => {});
   };
-  const getRemote = (): Promise<Client> => {
-    if (closed) return Promise.reject(new Error("Ditto MCP bridge is closed"));
+
+  const retireRemote = (entry: ManagedRemote) => {
+    if (remote === entry) {
+      remote = undefined;
+    }
+    entry.retired = true;
+    if (entry.inFlight === 0) {
+      closeManaged(entry);
+    } else {
+      retiredRemotes.add(entry);
+    }
+  };
+
+  const getRemote = (): ManagedRemote => {
+    if (closed) {
+      return {
+        pending: Promise.reject(new Error("Ditto MCP bridge is closed")),
+        inFlight: 0,
+        retired: true,
+        closed: true,
+      };
+    }
     if (!remote) {
-      const pending = connect(appCapabilities(server.getClientCapabilities()))
+      const entry: ManagedRemote = {
+        pending: Promise.resolve(undefined as unknown as Client),
+        inFlight: 0,
+        retired: false,
+        closed: false,
+      };
+      entry.pending = connect(appCapabilities(server.getClientCapabilities()))
         .then((client) => {
           const prevOnClose = client.onclose;
           client.onclose = () => {
-            if (remote === pending) {
+            if (remote === entry) {
               remote = undefined;
             }
+            entry.retired = true;
+            entry.closed = true;
+            retiredRemotes.delete(entry);
             prevOnClose?.();
           };
           return client;
         })
         .catch((error) => {
-          if (remote === pending) {
+          if (remote === entry) {
             remote = undefined;
           }
+          entry.retired = true;
+          entry.closed = true;
+          retiredRemotes.delete(entry);
           throw error;
         });
-      remote = pending;
+      remote = entry;
     }
     return remote;
   };
+
   const withRemote = async <T>(call: (client: Client) => Promise<T>): Promise<T> => {
-    const pending = getRemote();
-    const client = await pending;
+    const entry = getRemote();
+    entry.inFlight++;
     try {
+      const client = await entry.pending;
       return await call(client);
     } catch (error) {
       if (isResettableRemoteError(error)) {
-        resetRemote(pending);
+        retireRemote(entry);
       }
       throw error;
+    } finally {
+      entry.inFlight--;
+      if (entry.retired && entry.inFlight === 0) {
+        closeManaged(entry);
+      }
     }
   };
+
   server.onclose = () => {
     closed = true;
     const active = remote;
     remote = undefined;
-    void active?.then((client) => client.close()).catch(() => {});
+    if (active) {
+      closeManaged(active);
+    }
+    for (const entry of [...retiredRemotes]) {
+      closeManaged(entry);
+    }
   };
 
   server.setRequestHandler(ListToolsRequestSchema, async (request) => {

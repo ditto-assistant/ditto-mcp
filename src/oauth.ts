@@ -132,6 +132,22 @@ async function startLoopback(
     closeTimer.unref?.();
   };
 
+  const finishCallback = (
+    res: http.ServerResponse,
+    statusCode: number,
+    title: string,
+    detail: string,
+    settle: () => void,
+  ) => {
+    res.writeHead(statusCode, {
+      "Content-Type": "text/html",
+      Connection: "close",
+    });
+    res.end(callbackPage(title, detail), scheduleClose);
+    settle();
+    scheduleClose();
+  };
+
   const server = http.createServer((req, res) => {
     if (!req.url) {
       res.writeHead(400);
@@ -151,39 +167,25 @@ async function startLoopback(
     const error = url.searchParams.get("error");
 
     if (error) {
-      res.writeHead(400, {
-        "Content-Type": "text/html",
-        Connection: "close",
-      });
-      res.end(callbackPage("Ditto authorization failed", error), () => {
-        rejectCode(new Error(error));
-        scheduleClose();
-      });
+      finishCallback(res, 400, "Ditto authorization failed", error, () =>
+        rejectCode(new Error(error)),
+      );
       return;
     }
 
     if (returnedState !== state || !code) {
-      res.writeHead(400, {
-        "Content-Type": "text/html",
-        Connection: "close",
-      });
-      res.end(callbackPage("Ditto authorization failed", "Invalid callback state."), () => {
-        rejectCode(new Error("OAuth callback state mismatch"));
-        scheduleClose();
-      });
+      finishCallback(res, 400, "Ditto authorization failed", "Invalid callback state.", () =>
+        rejectCode(new Error("OAuth callback state mismatch")),
+      );
       return;
     }
 
-    res.writeHead(200, {
-      "Content-Type": "text/html",
-      Connection: "close",
-    });
-    res.end(
-      callbackPage("Ditto connected", "You can close this tab and return to your editor."),
-      () => {
-        resolveCode(code);
-        scheduleClose();
-      },
+    finishCallback(
+      res,
+      200,
+      "Ditto connected",
+      "You can close this tab and return to your editor.",
+      () => resolveCode(code),
     );
   });
   server.on("connection", (socket) => {
